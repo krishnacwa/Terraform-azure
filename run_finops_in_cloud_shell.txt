@@ -122,3 +122,9 @@ Run it on your own PC instead (no time limit, nothing is lost):
    az login
    python finops.py --max-subs 3
    python finops.py
+
+
+-----------------------------------------------------
+pip install --user azure-identity azure-mgmt-compute azure-mgmt-storage azure-mgmt-monitor azure-mgmt-network azure-mgmt-web azure-mgmt-resource openpyxl
+az account show --query "{Name:name, SubscriptionId:id}" -o table
+
