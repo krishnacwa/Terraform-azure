@@ -42,7 +42,8 @@ from azure.mgmt.storage import StorageManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.network import NetworkManagementClient
 from azure.mgmt.web import WebSiteManagementClient
-from azure.mgmt.resource import SubscriptionClient
+#from azure.mgmt.resource import SubscriptionClient
+from azure.mgmt.resource.subscriptions import SubscriptionClient
 
 AGE_THRESHOLDS = [30, 60, 90]  # days
 RISK_ORDER = ["Low", "Medium", "High"]
