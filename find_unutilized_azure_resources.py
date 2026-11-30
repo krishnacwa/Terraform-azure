@@ -21,10 +21,17 @@ Auth: uses DefaultAzureCredential (az login, env vars, or managed identity).
 
 Install:
   pip install azure-identity azure-mgmt-compute azure-mgmt-storage azure-mgmt-monitor \
-              azure-mgmt-network azure-mgmt-web
+              azure-mgmt-network azure-mgmt-web azure-mgmt-subscription openpyxl
+
+  Note: SubscriptionClient lives in the separate azure-mgmt-subscription package,
+  NOT in azure-mgmt-resource (that package only contains ResourceManagementClient).
 
 Usage:
-  python find_unutilized_azure_resources.py --subscription-id <SUB_ID>
+  # Scan every subscription your logged-in identity can access:
+  python find_unutilized_azure_resources.py
+
+  # Scan one or more specific subscriptions (comma-separated):
+  python find_unutilized_azure_resources.py --subscription-id <SUB_ID_1>,<SUB_ID_2>
 """
 
 import argparse
@@ -42,8 +49,7 @@ from azure.mgmt.storage import StorageManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.network import NetworkManagementClient
 from azure.mgmt.web import WebSiteManagementClient
-#from azure.mgmt.resource import SubscriptionClient
-from azure.mgmt.resource.subscriptions import SubscriptionClient
+from azure.mgmt.subscription import SubscriptionClient
 
 AGE_THRESHOLDS = [30, 60, 90]  # days
 RISK_ORDER = ["Low", "Medium", "High"]
@@ -551,30 +557,15 @@ def print_summary(label, rows):
     print(f"  {label}: {len(rows)} flagged ({parts})")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Find and risk-rate unutilized Azure resources")
-    parser.add_argument("--subscription-id", required=True)
-    parser.add_argument("--output-prefix", default="unutilized_azure")
-    parser.add_argument("--also-csv", action="store_true", help="Also write per-type CSV files")
-    args = parser.parse_args()
+def scan_subscription(credential, subscription_id, subscription_name):
+    """Runs every scanner against a single subscription and returns its scans list."""
+    compute_client = ComputeManagementClient(credential, subscription_id)
+    storage_client = StorageManagementClient(credential, subscription_id)
+    monitor_client = MonitorManagementClient(credential, subscription_id)
+    network_client = NetworkManagementClient(credential, subscription_id)
+    web_client = WebSiteManagementClient(credential, subscription_id)
 
-    credential = DefaultAzureCredential()
-    compute_client = ComputeManagementClient(credential, args.subscription_id)
-    storage_client = StorageManagementClient(credential, args.subscription_id)
-    monitor_client = MonitorManagementClient(credential, args.subscription_id)
-    network_client = NetworkManagementClient(credential, args.subscription_id)
-    web_client = WebSiteManagementClient(credential, args.subscription_id)
-    subscription_client = SubscriptionClient(credential)
-
-    try:
-        sub_info = subscription_client.subscriptions.get(args.subscription_id)
-        subscription_name = sub_info.display_name
-    except Exception:
-        subscription_name = args.subscription_id  # fall back to the raw ID
-
-    print(f"Scanning subscription '{subscription_name}' ({args.subscription_id}) for unutilized resources...\n")
-
-    scans = [
+    return [
         ("Unattached Disks", find_unattached_disks(compute_client, subscription_name), "disks"),
         ("Snapshots", find_old_snapshots(compute_client, subscription_name), "snapshots"),
         ("Idle Storage Accounts", find_idle_storage_accounts(storage_client, monitor_client, subscription_name), "storage_accounts"),
@@ -585,7 +576,65 @@ def main():
         ("Empty App Service Plans", find_empty_app_service_plans(web_client, subscription_name), "app_service_plans"),
     ]
 
-    print("Summary:")
+
+def main():
+    parser = argparse.ArgumentParser(description="Find and risk-rate unutilized Azure resources")
+    parser.add_argument(
+        "--subscription-id",
+        default=None,
+        help="Comma-separated subscription ID(s) to scan. Omit to scan every subscription you have access to.",
+    )
+    parser.add_argument("--output-prefix", default="unutilized_azure")
+    parser.add_argument("--also-csv", action="store_true", help="Also write per-type CSV files")
+    args = parser.parse_args()
+
+    credential = DefaultAzureCredential()
+    subscription_client = SubscriptionClient(credential)
+
+    # Build the list of (subscription_id, subscription_name) to scan
+    targets = []
+    if args.subscription_id:
+        for sid in [s.strip() for s in args.subscription_id.split(",") if s.strip()]:
+            try:
+                info = subscription_client.subscriptions.get(sid)
+                targets.append((sid, info.display_name))
+            except Exception:
+                targets.append((sid, sid))  # fall back to raw ID if lookup fails
+    else:
+        print("No --subscription-id given, discovering all accessible subscriptions...")
+        for sub in subscription_client.subscriptions.list():
+            if getattr(sub, "state", "Enabled") == "Enabled":
+                targets.append((sub.subscription_id, sub.display_name))
+        if not targets:
+            print("No enabled subscriptions found for this identity. Exiting.")
+            return
+
+    print(f"\nWill scan {len(targets)} subscription(s):")
+    for sid, sname in targets:
+        print(f"  - {sname} ({sid})")
+
+    # Merge results across subscriptions, keyed by resource-type label
+    combined_rows = defaultdict(list)
+    label_order = []
+    filekey_by_label = {}
+
+    for sid, sname in targets:
+        print(f"\n=== Scanning '{sname}' ({sid}) ===")
+        try:
+            sub_scans = scan_subscription(credential, sid, sname)
+        except Exception as e:
+            print(f"  Skipped — could not access this subscription: {e}")
+            continue
+        for label, rows, filekey in sub_scans:
+            if label not in filekey_by_label:
+                label_order.append(label)
+                filekey_by_label[label] = filekey
+            combined_rows[label].extend(rows)
+            print_summary(f"  {label}", rows)
+
+    scans = [(label, combined_rows[label], filekey_by_label[label]) for label in label_order]
+
+    print("\nCombined totals across all scanned subscriptions:")
     for label, rows, filekey in scans:
         print_summary(label, rows)
         if args.also_csv:
@@ -595,7 +644,8 @@ def main():
     write_excel_report(scans, excel_filename)
 
     print(f"\nDone. Open {excel_filename} and share it directly — it has a Summary sheet, "
-          f"one tab per resource type, and an 'All Flagged (by Risk)' tab sorted highest risk first.")
+          f"one tab per resource type (across all scanned subscriptions), and an "
+          f"'All Flagged (by Risk)' tab sorted highest risk first.")
 
 
 if __name__ == "__main__":
