@@ -1,0 +1,70 @@
+# Requires: Az.Accounts, Az.ResourceGraph. Reader access on all subscriptions.
+Connect-AzAccount
+
+$query = @"
+resources
+| where type !in~ ('microsoft.resources/subscriptions/resourcegroups')
+| project subscriptionId, resourceGroup, location, name, type, id,
+          status = coalesce(tostring(properties.extended.instanceView.powerState.displayStatus),
+                            tostring(properties.provisioningState), 'N/A')
+"@
+
+# 1. Pull all resources (paged)
+$all = @(); $skip = $null
+do {
+    $p = @{ Query = $query; First = 1000; UseTenantScope = $true }
+    if ($skip) { $p.SkipToken = $skip }
+    $r = Search-AzGraph @p
+    if ($r.Data) { $all += $r.Data; $skip = $r.SkipToken } else { $all += $r; $skip = $null }
+} while ($skip)
+"Total resources found: $($all.Count)"
+
+# 2. Check diagnostic settings in parallel
+$token = (Get-AzAccessToken -ResourceUrl "https://management.azure.com").Token
+if ($token -is [securestring]) { $token = $token | ConvertFrom-SecureString -AsPlainText }
+
+$results = $all | ForEach-Object -ThrottleLimit 20 -Parallel {
+    $res = $_
+    $uri = "https://management.azure.com$($res.id)/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview"
+    $headers = @{ Authorization = "Bearer $using:token" }
+    $logsStatus = "NotEnabled"
+
+    for ($i = 0; $i -lt 4; $i++) {
+        try {
+            $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -ErrorAction Stop
+            $enabled = $resp.value | Where-Object {
+                $_.properties.workspaceId -and
+                ($_.properties.logs | Where-Object enabled -eq $true)
+            }
+            $logsStatus = if ($enabled) { "Enabled" } else { "NotEnabled" }
+            break
+        } catch {
+            $code = $_.Exception.Response.StatusCode.value__
+            if ($code -eq 429) { Start-Sleep -Seconds (5 * ($i + 1)); continue }
+            if ($code -in 400, 404) { $logsStatus = "NotSupported"; break }
+            $logsStatus = "CheckFailed($code)"; break
+        }
+    }
+
+    [pscustomobject]@{
+        SubscriptionId = $res.subscriptionId
+        ResourceGroup  = $res.resourceGroup
+        Region         = $res.location
+        ResourceName   = $res.name
+        ResourceType   = $res.type
+        ResourceId     = $res.id
+        CurrentStatus  = $res.status
+        LogsStatus     = $logsStatus
+    }
+}
+
+# 3. Output
+$results | Export-Csv .\all-resources-log-status.csv -NoTypeInformation
+$notEnabled = $results | Where-Object LogsStatus -eq "NotEnabled"
+$notEnabled | Export-Csv .\logs-NOT-enabled.csv -NoTypeInformation
+
+"`n--- Summary ---"
+$results | Group-Object LogsStatus | Select-Object Name, Count | Format-Table
+"Total resources WITHOUT logs enabled: $($notEnabled.Count)"
+$notEnabled | Group-Object SubscriptionId | Sort-Object Count -Descending |
+    Select-Object Name, Count | Format-Table
